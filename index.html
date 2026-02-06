@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>鬼レンチャン 採点プレイヤー Ver.4</title>
+    <title>鬼レンチャン 採点プレイヤー Ver.5</title>
     <style>
         body {
             background-color: #000;
@@ -35,7 +35,6 @@
             flex-grow: 1;
         }
 
-        /* UIオーバーレイ */
         #ui-layer {
             position: absolute;
             top: 0; left: 0; width: 100%; height: 100%;
@@ -58,9 +57,7 @@
             text-shadow: 0 0 5px rgba(255, 204, 0, 0.8);
             text-align: right;
         }
-        .accuracy-live {
-            font-size: 14px; color: #fff;
-        }
+        .accuracy-live { font-size: 14px; color: #fff; }
 
         #lyrics-display {
             position: absolute;
@@ -72,9 +69,7 @@
             text-shadow: 2px 2px 4px #000;
             z-index: 10;
         }
-        #lyrics-sub {
-            font-size: 14px; color: #aaa; margin-top: 5px;
-        }
+        #lyrics-sub { font-size: 14px; color: #aaa; margin-top: 5px; }
 
         #hantei-msg {
             position: absolute;
@@ -128,18 +123,22 @@
             box-shadow: 0 0 15px #00ccff;
             transition: transform 0.1s;
         }
-        .btn:active { transform: scale(0.95); }
         .file-btn { background: #555; box-shadow: none; border-color: #888; font-size: 16px; }
         
         .toggle-btn {
             background: #333; border: 1px solid #888; color: #aaa;
             padding: 5px 10px; font-size: 12px; border-radius: 4px; cursor: pointer;
-            margin-right: 10px;
+            margin-right: 5px;
         }
         .toggle-btn.active { background: #00dd00; color: white; border-color: #fff; }
 
+        .oct-btn {
+            background: #444; border: 1px solid #666; color: #fff;
+            padding: 5px 10px; margin: 0 2px; border-radius: 4px; cursor: pointer;
+        }
+        .oct-btn.selected { background: #00ccff; border-color: #fff; font-weight: bold; }
+
         input[type="file"] { display: none; }
-        
         #result-area { display: none; text-align: center; margin-bottom: 20px; }
         .result-score { font-size: 60px; color: #ffcc00; font-weight: bold; }
         .result-rank { font-size: 100px; color: #ff0055; font-weight: bold; line-height: 1; margin: 10px 0;}
@@ -170,8 +169,17 @@
             <div id="header-info">
                 <div>
                     <div style="font-size:16px; color:#fff; font-weight:bold;" id="song-title">Song Title</div>
-                    <div style="margin-top:5px;">
+                    <div style="margin-top:5px; display:flex; align-items:center;">
                         <button id="guide-toggle" class="toggle-btn">ガイド音 OFF</button>
+                        
+                        <div style="margin-left:10px; font-size:10px; color:#aaa;">
+                            表示<br>Oct
+                        </div>
+                        <div style="margin-left:5px;">
+                            <button class="oct-btn" id="oct-down">下</button>
+                            <button class="oct-btn selected" id="oct-mid">標準</button>
+                            <button class="oct-btn" id="oct-up">上</button>
+                        </div>
                     </div>
                 </div>
                 <div class="score-box">
@@ -189,8 +197,8 @@
         <div id="countdown-overlay">4</div>
 
         <div id="start-screen">
-            <h2 style="color:#00ccff; margin-bottom: 5px;">鬼レンチャン 採点機 V4</h2>
-            <p style="font-size:12px; color:#aaa; margin-bottom: 10px;">補正・調整機能つき</p>
+            <h2 style="color:#00ccff; margin-bottom: 5px;">鬼レンチャン 採点機 V5</h2>
+            <p style="font-size:12px; color:#aaa; margin-bottom: 10px;">音色改善 & オクターブ調整</p>
             
             <div id="result-area">
                 <div>音程正確率</div>
@@ -216,16 +224,15 @@
                     タイミング調整(ズレ補正) <span id="offset-val" class="setting-val-disp">0ms</span>
                 </div>
                 <input type="range" id="latency-offset" min="-200" max="500" step="10" value="0">
-                <div style="font-size:10px; color:#888; margin-top:2px;">※遅れる場合はプラス(+)に設定</div>
             </div>
         </div>
     </div>
 
 <script>
 /**
- * 鬼レンチャン風 プレイヤー Ver.4
- * - 半音クオンタイズ表示 (カクカク補正)
- * - タイミング調整 (Latency Offset)
+ * 鬼レンチャン風 プレイヤー Ver.5
+ * - ガイド音を正弦波(Sine)に変更 & 1オクターブ下げ
+ * - 表示オクターブ調整ボタン追加
  */
 
 // --- 変数定義 ---
@@ -249,7 +256,8 @@ let isVoiceActive = false;
 let detectedPitch = -1;
 
 // 設定値
-let userLatencyMs = 0; // ユーザー設定のオフセット
+let userLatencyMs = 0;
+let displayOctaveOffset = 0; // -1, 0, +1 (x12 semitones)
 
 // 採点用
 let totalCheckFrames = 0;
@@ -277,11 +285,14 @@ const resScore = document.getElementById('res-score');
 const resRank = document.getElementById('res-rank');
 const guideToggle = document.getElementById('guide-toggle');
 
-// 設定UI
 const micThreshInput = document.getElementById('mic-threshold');
 const micValDisp = document.getElementById('mic-val');
 const latencyInput = document.getElementById('latency-offset');
 const offsetValDisp = document.getElementById('offset-val');
+
+const octDown = document.getElementById('oct-down');
+const octMid = document.getElementById('oct-mid');
+const octUp = document.getElementById('oct-up');
 
 // リサイズ
 function resizeCanvas() {
@@ -297,6 +308,17 @@ latencyInput.addEventListener('input', (e) => {
     userLatencyMs = parseInt(e.target.value);
     offsetValDisp.innerText = (userLatencyMs > 0 ? "+" : "") + userLatencyMs + "ms"; 
 });
+
+function setOctave(val, btn) {
+    displayOctaveOffset = val;
+    octDown.classList.remove('selected');
+    octMid.classList.remove('selected');
+    octUp.classList.remove('selected');
+    btn.classList.add('selected');
+}
+octDown.addEventListener('click', () => setOctave(-1, octDown));
+octMid.addEventListener('click', () => setOctave(0, octMid));
+octUp.addEventListener('click', () => setOctave(1, octUp));
 
 fileInput.addEventListener('change', (e) => {
     const file = e.target.files[0];
@@ -343,22 +365,28 @@ async function initAudio() {
     microphone.connect(analyser);
     pitchBuffer = new Array(BUFFER_SIZE).fill(-1);
 
+    // ガイド音: 正弦波(sine)に変更
     guideOsc = audioCtx.createOscillator();
     guideGain = audioCtx.createGain();
-    guideOsc.type = 'sawtooth';
+    guideOsc.type = 'sine'; // 優しい音
     guideOsc.frequency.value = 440;
     guideGain.gain.value = 0;
     
+    // 軽くフィルター
     const filter = audioCtx.createBiquadFilter();
     filter.type = "lowpass";
-    filter.frequency.value = 1000;
+    filter.frequency.value = 800;
     guideOsc.connect(filter);
     filter.connect(guideGain);
     guideGain.connect(audioCtx.destination);
     guideOsc.start();
 }
 
-function getFreq(pitch) { return 440 * Math.pow(2, (pitch - 69) / 12); }
+// 1オクターブ下げて再生
+function getFreq(pitch) { 
+    // pitch - 12 (1オクターブ下)
+    return 440 * Math.pow(2, ((pitch - 12) - 69) / 12); 
+}
 
 // --- 音程検出 ---
 function getPitch() {
@@ -451,8 +479,6 @@ function gameLoop() {
 
     const globalBeat = elapsedTime * (songBPM / 60);
 
-    // --- 補正用時間計算 ---
-    // 判定タイミング調整: 遅延がある場合、少し「昔」の音符と比較する
     const latencySec = userLatencyMs / 1000;
     const detectionTime = Math.max(0, elapsedTime - latencySec);
     const detectionBeat = detectionTime * (songBPM / 60);
@@ -480,9 +506,8 @@ function gameLoop() {
         return;
     }
 
-    // --- 判定用ターゲット取得 (ズレ補正時間を使用) ---
+    // --- 判定用ターゲット取得 ---
     let targetNote = null;
-    // 判定用のページを探す
     let detBeatSum = 0;
     let detPage = null;
     let detPageStart = 0;
@@ -500,7 +525,6 @@ function gameLoop() {
         const detLocalBeat = detectionBeat - detPageStart;
         for (let note of detPage.notes) {
             if (note.pitch !== -999) {
-                // 判定猶予を少し緩める
                 if (detLocalBeat >= note.startBeat - 0.1 && detLocalBeat < note.startBeat + note.lengthBeat + 0.1) {
                     targetNote = note;
                     break;
@@ -520,8 +544,7 @@ function gameLoop() {
     let validPitches = pitchBuffer.filter(p => p !== -1);
     detectedPitch = (validPitches.length > 0) ? (validPitches.reduce((a,b)=>a+b,0)/validPitches.length) : -1;
 
-    // --- クオンタイズ（カクカク補正） ---
-    // 検出したピッチを最も近い整数（半音）に丸める
+    // クオンタイズ
     let quantizedPitch = -1;
     if (detectedPitch !== -1) {
         quantizedPitch = Math.round(detectedPitch);
@@ -531,7 +554,6 @@ function gameLoop() {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
     if (currentPage) {
-        // 歌詞更新
         if (lyricsMain.innerText !== (currentPage.lyrics || "")) {
             lyricsMain.innerText = currentPage.lyrics || " ";
             const nextP = songData[pageIndex+1];
@@ -545,7 +567,7 @@ function gameLoop() {
 
         drawGrid(baseOffsetY);
 
-        // --- 音符描画 ---
+        // ガイド音
         let guidePlaying = false;
         let guidePitch = 0;
 
@@ -559,11 +581,8 @@ function gameLoop() {
             let isCurrent = localBeat >= note.startBeat && !isPassed;
 
             let color = '#fff'; 
-            if (isPassed || (isCurrent && localBeat > note.startBeat)) {
-                color = '#555'; 
-            }
+            if (isPassed || (isCurrent && localBeat > note.startBeat)) { color = '#555'; }
             if (isCurrent) {
-                // ガイド音は「現在の表示時間」に合わせて鳴らす（判定とは別）
                 guidePlaying = true;
                 guidePitch = note.pitch;
             }
@@ -581,25 +600,24 @@ function gameLoop() {
         updateGuide(guidePlaying, guidePitch);
 
         // --- 判定 & 軌跡保存 ---
-        // 判定は「補正済みの時間」で行うが、描画は「現在の表示位置」に行う
         if (isVoiceActive && quantizedPitch !== -1) {
-            let displayPitch = quantizedPitch; // 丸めた音程を使用
+            let displayPitch = quantizedPitch;
             let isHit = false;
 
             if (targetNote) {
-                // ターゲットとの差分（整数同士の比較になる）
                 let diff = Math.abs(quantizedPitch - targetNote.pitch);
                 let octDiff = diff % 12;
                 if (octDiff > 6) octDiff = 12 - octDiff; 
 
-                // 半音単位で合っていればOK (0であること)
                 if (octDiff === 0) {
                     isHit = true;
                 }
 
-                // 描画位置補正 (ターゲットの近くのオクターブへ)
+                // 描画位置: オクターブ自動合わせ + 手動オフセット
                 let minVisDiff = 999;
                 let bestVisPitch = displayPitch;
+                
+                // まずターゲットに一番近いオクターブを探す
                 for (let oct = -2; oct <= 2; oct++) {
                     let p = quantizedPitch + (oct * 12);
                     if (Math.abs(p - targetNote.pitch) < minVisDiff) {
@@ -607,29 +625,24 @@ function gameLoop() {
                         bestVisPitch = p;
                     }
                 }
-                displayPitch = bestVisPitch;
+                // そこから手動オフセット分ズラす (-1なら-12)
+                displayPitch = bestVisPitch + (displayOctaveOffset * 12);
 
                 totalCheckFrames++;
                 if (isHit) hitFrames++;
             } else {
                  while (displayPitch < midPitch - 6) displayPitch += 12;
                  while (displayPitch > midPitch + 6) displayPitch -= 12;
+                 displayPitch += (displayOctaveOffset * 12);
             }
             
-            // 軌跡保存
             const beatDelta = deltaTime * (songBPM / 60);
             const w = (beatDelta / currentPage.beatDuration) * canvas.width;
-            
-            // 表示上の位置 (判定タイミングではなく、現在の描画ヘッドの位置に描く)
-            // ただし、レイテンシー補正を入れている場合、「判定された音」は「少し前」のものなので、
-            // 厳密には描画位置もズラすべきだが、ユーザー体験としては「カーソルの位置」に出るのが自然。
             const x = (localBeat / currentPage.beatDuration) * canvas.width - w; 
             const y = baseOffsetY - (displayPitch * PITCH_SCALE);
             
             if (!currentPage.trails) currentPage.trails = [];
-            currentPage.trails.push({
-                x: x, y: y, w: w, isHit: isHit
-            });
+            currentPage.trails.push({ x: x, y: y, w: w, isHit: isHit });
 
             if (isHit && targetNote) {
                 showHantei("OK!", '#ffff00');
@@ -653,7 +666,6 @@ function gameLoop() {
                     ctx.fillStyle = '#ff4444'; 
                     ctx.shadowBlur = 0;
                 }
-                // バーと同じ高さ・形で描画
                 drawRoundedRect(ctx, t.x, t.y - BAR_HEIGHT/2, Math.max(t.w, 1), BAR_HEIGHT, 2, ctx.fillStyle);
                 ctx.shadowBlur = 0;
             });
