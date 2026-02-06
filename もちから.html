@@ -1,0 +1,592 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>鬼レンチャン風 プレイヤー</title>
+    <style>
+        body {
+            background-color: #000;
+            color: white;
+            font-family: 'Helvetica Neue', Arial, sans-serif;
+            margin: 0;
+            overflow: hidden; /* スクロール禁止 */
+            touch-action: none;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+        }
+
+        /* 画面コンテナ */
+        #game-container {
+            position: relative;
+            width: 100%;
+            height: 100%;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+
+        canvas {
+            display: block;
+            background: linear-gradient(to bottom, #2a2a2a, #000);
+            width: 100%;
+            flex-grow: 1;
+        }
+
+        /* UIオーバーレイ */
+        #ui-layer {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            pointer-events: none;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+        }
+
+        #header-info {
+            padding: 10px;
+            background: rgba(0,0,0,0.5);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .score-box {
+            font-size: 20px; font-weight: bold; color: #ffcc00;
+            text-shadow: 0 0 5px rgba(255, 204, 0, 0.8);
+        }
+
+        #start-screen {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.9);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            z-index: 100;
+            pointer-events: auto;
+        }
+        
+        .btn {
+            background: linear-gradient(to bottom, #00ccff, #0088cc);
+            border: 2px solid #fff;
+            color: white;
+            padding: 15px 40px;
+            font-size: 20px;
+            font-weight: bold;
+            border-radius: 30px;
+            margin: 10px;
+            cursor: pointer;
+            box-shadow: 0 0 15px #00ccff;
+            transition: transform 0.1s;
+        }
+        .btn:active { transform: scale(0.95); }
+        .file-btn { background: #555; box-shadow: none; border-color: #888; font-size: 16px; }
+
+        input[type="file"] { display: none; }
+
+        #lyrics-display {
+            position: absolute;
+            top: 15%;
+            width: 100%;
+            text-align: center;
+            font-size: 24px;
+            font-weight: bold;
+            text-shadow: 2px 2px 4px #000;
+            z-index: 10;
+        }
+        #lyrics-sub {
+            font-size: 14px; color: #aaa; margin-top: 5px;
+        }
+
+        /* 判定エフェクト */
+        #hantei-msg {
+            position: absolute;
+            top: 40%; left: 50%;
+            transform: translate(-50%, -50%);
+            font-size: 40px;
+            font-weight: bold;
+            opacity: 0;
+            transition: opacity 0.2s;
+            text-shadow: 0 0 10px white;
+        }
+
+    </style>
+</head>
+<body>
+
+    <div id="game-container">
+        <canvas id="gameCanvas"></canvas>
+
+        <div id="ui-layer">
+            <div id="header-info">
+                <div style="font-size:14px; color:#aaa;" id="song-title">Song Title</div>
+                <div class="score-box">COMBO: <span id="combo-disp">0</span></div>
+            </div>
+            <div id="lyrics-display">
+                <span id="current-lyrics">歌詞読み込み待ち...</span>
+                <div id="lyrics-sub"></div>
+            </div>
+            <div id="hantei-msg">PERFECT!!</div>
+        </div>
+
+        <div id="start-screen">
+            <h2 style="color:#00ccff; margin-bottom: 5px;">鬼レンチャン Player</h2>
+            <p style="font-size:12px; color:#aaa; margin-bottom: 20px;">※イヤホン推奨 / マイク許可必須</p>
+            
+            <label class="btn file-btn">
+                📂 JSONファイルを読み込む
+                <input type="file" id="file-input" accept=".json">
+            </label>
+            <div id="file-status" style="margin-bottom:20px; font-size:14px; color:#888;">ファイル未選択</div>
+
+            <button class="btn" id="start-btn" style="opacity: 0.5; pointer-events: none;">▶ START</button>
+            
+            <div style="margin-top:20px;">
+                <label style="font-size:12px; color:#aaa;">マイク感度調整</label><br>
+                <input type="range" id="mic-threshold" min="0.01" max="0.1" step="0.01" value="0.03">
+            </div>
+        </div>
+    </div>
+
+<script>
+/**
+ * 鬼レンチャン風 プレイヤー (AudioContext + AutoCorrelate)
+ */
+
+// 設定・状態
+let songData = [];
+let songMeta = {};
+let isPlaying = false;
+let audioCtx, analyser, microphone, scriptProcessor;
+let pitchBuffer = []; // 平滑化用
+const BUFFER_SIZE = 5;
+
+// ゲーム進行
+let startTime = 0;
+let currentCombo = 0;
+let maxCombo = 0;
+let lastHanteiTime = 0;
+let isVoiceActive = false;
+let detectedPitch = -1; // MIDI Note Number
+let songStats = { min: 999, max: -999 };
+
+// 描画関連
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+const PITCH_SCALE = 12; // 1音あたりの高さpx
+const BAR_HEIGHT = 20;
+
+// DOM
+const startScreen = document.getElementById('start-screen');
+const startBtn = document.getElementById('start-btn');
+const fileInput = document.getElementById('file-input');
+const fileStatus = document.getElementById('file-status');
+const lyricsMain = document.getElementById('current-lyrics');
+const lyricsSub = document.getElementById('lyrics-sub');
+const comboDisp = document.getElementById('combo-disp');
+const hanteiMsg = document.getElementById('hantei-msg');
+const titleDisp = document.getElementById('song-title');
+const micThreshInput = document.getElementById('mic-threshold');
+
+// リサイズ対応
+function resizeCanvas() {
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+
+// ファイル読み込み
+fileInput.addEventListener('change', (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+        try {
+            const json = JSON.parse(ev.target.result);
+            if (json.meta) songMeta = json.meta;
+            if (json.data) songData = json.data; else songData = json;
+            
+            fileStatus.innerText = "読込OK: " + (songMeta.title || "無題");
+            fileStatus.style.color = "#00ff00";
+            titleDisp.innerText = songMeta.title || "";
+            
+            // 音域計算
+            updateSongStats();
+            
+            // スタートボタン有効化
+            startBtn.style.opacity = 1;
+            startBtn.style.pointerEvents = "auto";
+        } catch (err) {
+            fileStatus.innerText = "エラー: 正しいJSONではありません";
+        }
+    };
+    reader.readAsText(file);
+});
+
+function updateSongStats() {
+    let min = 999, max = -999;
+    songData.forEach(page => {
+        page.notes.forEach(n => {
+            if (n.pitch !== -999) {
+                if (n.pitch < min) min = n.pitch;
+                if (n.pitch > max) max = n.pitch;
+            }
+        });
+    });
+    // 少し余裕を持たせる
+    songStats = { min: min - 2, max: max + 2 };
+}
+
+// スタート処理
+startBtn.addEventListener('click', async () => {
+    try {
+        await initAudio(); // マイク初期化
+        startScreen.style.display = 'none';
+        isPlaying = true;
+        startTime = audioCtx.currentTime;
+        currentCombo = 0;
+        updateCombo(0);
+        gameLoop();
+    } catch (e) {
+        alert("マイクの起動に失敗しました。\n・HTTPS接続か確認してください\n・ブラウザの設定でマイクを許可してください\n" + e);
+    }
+});
+
+// オーディオ初期化 (Pitch Detection)
+async function initAudio() {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    
+    microphone = audioCtx.createMediaStreamSource(stream);
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 2048;
+    microphone.connect(analyser);
+
+    // バッファの初期化
+    pitchBuffer = new Array(BUFFER_SIZE).fill(-1);
+}
+
+// 音程検出 (自己相関関数による簡易実装)
+function getPitch() {
+    const bufferLength = analyser.fftSize;
+    const buffer = new Float32Array(bufferLength);
+    analyser.getFloatTimeDomainData(buffer);
+
+    // 音量チェック (ノイズ対策)
+    let rms = 0;
+    for (let i = 0; i < bufferLength; i++) rms += buffer[i] * buffer[i];
+    rms = Math.sqrt(rms / bufferLength);
+    
+    const threshold = parseFloat(micThreshInput.value); // 感度
+    if (rms < threshold) return -1; // 音が小さい
+
+    // 自己相関
+    // 歌声の周波数帯域 (約80Hz - 1000Hz) に絞って探索
+    // 44100Hzの場合、80Hzは約550サンプル、1000Hzは約44サンプル
+    const sampleRate = audioCtx.sampleRate;
+    const minPeriod = Math.floor(sampleRate / 1000); 
+    const maxPeriod = Math.floor(sampleRate / 80); 
+
+    let bestPeriod = 0;
+    let maxCorrelation = 0;
+
+    for (let p = minPeriod; p <= maxPeriod; p++) {
+        let correlation = 0;
+        // 精度と速度のバランスのため、少し間引いて計算しても良いが、ここは全探索
+        for (let i = 0; i < bufferLength - p; i++) {
+            correlation += buffer[i] * buffer[i + p];
+        }
+        
+        // 正規化 (YINアルゴリズム的アプローチの簡易版)
+        // 簡易実装ではそのまま相関を見る
+        if (correlation > maxCorrelation) {
+            maxCorrelation = correlation;
+            bestPeriod = p;
+        }
+    }
+
+    // 確信度が低い場合は無視
+    if (maxCorrelation < 0.01) return -1;
+
+    // 周波数計算
+    const frequency = sampleRate / bestPeriod;
+    
+    // MIDIノート番号への変換: 69 + 12 * log2(freq / 440)
+    const midiNum = 69 + 12 * Math.log2(frequency / 440);
+    return midiNum; // 小数点を含む (ピッチのズレも表現するため)
+}
+
+// ゲームループ
+function gameLoop() {
+    if (!isPlaying) return;
+
+    // 1. 時間管理
+    const currentTime = audioCtx.currentTime;
+    const elapsedTime = currentTime - startTime;
+    const bpm = parseInt(songMeta.bpm) || 120;
+    const globalBeat = elapsedTime * (bpm / 60);
+
+    // 2. 現在のページを探す
+    let beatSum = 0;
+    let currentPage = null;
+    let pageStartBeat = 0;
+    let nextPageLyrics = "";
+
+    for (let i = 0; i < songData.length; i++) {
+        const p = songData[i];
+        if (globalBeat >= beatSum && globalBeat < beatSum + p.beatDuration) {
+            currentPage = p;
+            pageStartBeat = beatSum;
+            if (songData[i+1]) nextPageLyrics = songData[i+1].lyrics || "";
+            break;
+        }
+        beatSum += p.beatDuration;
+    }
+
+    // 終了判定
+    const totalBeats = songData.reduce((acc, p) => acc + p.beatDuration, 0);
+    if (globalBeat > totalBeats + 2) {
+        showResult();
+        return;
+    }
+
+    // 3. 音程検出 & 平滑化
+    const rawPitch = getPitch();
+    // オクターブ補正 (男性/女性キーの違いを吸収するため、一番近いオクターブに寄せる処理を入れると親切だが、今回は単純に)
+    
+    // バッファリングして滑らかに
+    if (rawPitch !== -1) {
+        pitchBuffer.shift();
+        pitchBuffer.push(rawPitch);
+        isVoiceActive = true;
+    } else {
+        isVoiceActive = false; // 音が途切れた
+        // バッファリセットはしない（残響表現のため）
+    }
+
+    // 平均ピッチ算出 (-1を除外)
+    let validPitches = pitchBuffer.filter(p => p !== -1);
+    if (validPitches.length > 0) {
+        detectedPitch = validPitches.reduce((a, b) => a + b, 0) / validPitches.length;
+    } else {
+        detectedPitch = -1;
+    }
+
+    // 4. 描画
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    if (currentPage) {
+        // 歌詞表示
+        if (lyricsMain.innerText !== (currentPage.lyrics || "")) {
+            lyricsMain.innerText = currentPage.lyrics || " ";
+            lyricsSub.innerText = "Next: " + nextPageLyrics;
+        }
+
+        // ページ内での現在位置 (0 〜 page.beatDuration)
+        const localBeat = globalBeat - pageStartBeat;
+        
+        // 基準Y座標計算 (ページの音域の中心を画面中央に)
+        const pageMin = getPageMinMax(currentPage).min;
+        const pageMax = getPageMinMax(currentPage).max;
+        const midPitch = (pageMin + pageMax) / 2;
+        // 画面中央より少し下を基準にする
+        const centerY = canvas.height / 2 + 50; 
+        const baseOffsetY = centerY + (midPitch * PITCH_SCALE);
+
+        // グリッド描画
+        drawGrid(baseOffsetY);
+
+        // POINT枠描画
+        if (currentPage.points) {
+            currentPage.points.forEach(pt => {
+                const x = (pt.startBeat / currentPage.beatDuration) * canvas.width;
+                const w = ((pt.endBeat - pt.startBeat) / currentPage.beatDuration) * canvas.width;
+                // ページ全体の高さをカバー
+                const topY = baseOffsetY - (pageMax * PITCH_SCALE) - 30;
+                const h = (pageMax - pageMin) * PITCH_SCALE + 60;
+                
+                ctx.fillStyle = 'rgba(150, 0, 255, 0.15)';
+                ctx.fillRect(x, topY, w, h);
+                ctx.strokeStyle = '#aa00ff';
+                ctx.lineWidth = 2;
+                ctx.strokeRect(x, topY, w, h);
+                ctx.fillStyle = '#aa00ff';
+                ctx.font = '10px Arial';
+                ctx.fillText("POINT", x+2, topY - 2);
+            });
+        }
+
+        // 音符描画 & 判定
+        let targetNote = null;
+        
+        currentPage.notes.forEach(note => {
+            if (note.pitch === -999) return;
+
+            const x = (note.startBeat / currentPage.beatDuration) * canvas.width;
+            const w = (note.lengthBeat / currentPage.beatDuration) * canvas.width;
+            const y = baseOffsetY - (note.pitch * PITCH_SCALE);
+
+            // 色決定 (通過済み、現在、未来)
+            let color = '#444'; // 未来
+            if (localBeat > note.startBeat + note.lengthBeat) {
+                color = '#aaaa00'; // 過去 (成功時)
+                // 本来はノートごとに成功失敗ステータスを持つべきだが、簡易版として一律色
+            } else if (localBeat >= note.startBeat) {
+                color = '#fff'; // 現在
+                targetNote = note; // 今歌うべき音
+            }
+
+            // バー描画
+            drawRoundedRect(ctx, x, y - BAR_HEIGHT/2, w, BAR_HEIGHT, 4, color);
+
+            // 音階ラベル (最高音・最低音のみ)
+            if (note.pitch === songStats.max || note.pitch === songStats.min) {
+                 ctx.fillStyle = color; ctx.font = '10px Arial'; ctx.textAlign = 'center';
+                 ctx.fillText(getNoteName(note.pitch), x + w/2, y - 12);
+            }
+        });
+
+        // カーソル (再生ヘッド)
+        const cursorX = (localBeat / currentPage.beatDuration) * canvas.width;
+        ctx.strokeStyle = '#ff0055';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(cursorX, 0); ctx.lineTo(cursorX, canvas.height);
+        ctx.stroke();
+
+        // 自分の音程を表示 (Spark)
+        if (isVoiceActive && detectedPitch !== -1) {
+            // オクターブ合わせ: ターゲットがある場合、一番近いオクターブに補正してあげる
+            let displayPitch = detectedPitch;
+            if (targetNote) {
+                while (displayPitch < targetNote.pitch - 6) displayPitch += 12;
+                while (displayPitch > targetNote.pitch + 6) displayPitch -= 12;
+            }
+
+            const myY = baseOffsetY - (displayPitch * PITCH_SCALE);
+            
+            // 判定ロジック
+            let isHit = false;
+            if (targetNote) {
+                const diff = Math.abs(displayPitch - targetNote.pitch);
+                // 半音の半分(0.5)以内ならOKとする
+                if (diff < 0.5) {
+                    isHit = true;
+                    // ピタリ賞エフェクト
+                    ctx.shadowBlur = 20;
+                    ctx.shadowColor = '#ffff00';
+                }
+            }
+
+            // 自分のカーソル描画
+            ctx.fillStyle = isHit ? '#ffff00' : '#ff0000';
+            ctx.beginPath();
+            ctx.arc(cursorX, myY, 8, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.shadowBlur = 0;
+
+            // 軌跡を残す (簡易実装: パーティクル配列を作るのがベストだが今回は省略)
+
+            // コンボ処理
+            if (isHit) {
+                showHantei("OK!", '#ffff00');
+                // コンボ加算は一定間隔で行うなどの制御が必要だが、
+                // 簡易的に「判定が変わった瞬間」などをトリガーにするのが良い
+                // ここでは描画毎になってしまうので、実際はもっと複雑な管理が必要
+            }
+        }
+    }
+
+    requestAnimationFrame(gameLoop);
+}
+
+function showResult() {
+    isPlaying = false;
+    ctx.fillStyle = 'rgba(0,0,0,0.8)';
+    ctx.fillRect(0,0,canvas.width, canvas.height);
+    ctx.fillStyle = 'white';
+    ctx.font = '30px Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText("FINISH", canvas.width/2, canvas.height/2);
+    
+    startBtn.innerText = "もう一度遊ぶ";
+    startScreen.style.display = 'flex';
+}
+
+// ヘルパー
+function getPageMinMax(page) {
+    let min = 999, max = -999;
+    let hasNote = false;
+    page.notes.forEach(n => {
+        if (n.pitch !== -999) {
+            if(n.pitch < min) min = n.pitch;
+            if(n.pitch > max) max = n.pitch;
+            hasNote = true;
+        }
+    });
+    if (!hasNote) return { min: 60, max: 72 };
+    return { min, max };
+}
+
+function getNoteName(midi) {
+    const names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    const idx = Math.round(midi) % 12;
+    return names[idx];
+}
+
+function drawRoundedRect(ctx, x, y, w, h, r, color) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, r);
+    ctx.fill();
+}
+
+function drawGrid(baseOffsetY) {
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = '#333';
+    // 画面全体に線を引く
+    const startIdx = Math.floor((baseOffsetY - canvas.height) / PITCH_SCALE);
+    const endIdx = Math.floor((baseOffsetY) / PITCH_SCALE);
+    for(let i=startIdx; i<=endIdx+10; i++) {
+        const y = baseOffsetY - (i * PITCH_SCALE);
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(canvas.width, y); ctx.stroke();
+    }
+}
+
+// 判定表示用
+let hanteiTimer = null;
+function showHantei(text, color) {
+    // チラつき防止のため、一定時間経過していない場合は更新しない
+    const now = Date.now();
+    if (now - lastHanteiTime < 200) return; 
+    
+    lastHanteiTime = now;
+    hanteiMsg.innerText = text;
+    hanteiMsg.style.color = color;
+    hanteiMsg.style.opacity = 1;
+    
+    // コンボ増加
+    currentCombo++;
+    updateCombo(currentCombo);
+
+    if(hanteiTimer) clearTimeout(hanteiTimer);
+    hanteiTimer = setTimeout(() => {
+        hanteiMsg.style.opacity = 0;
+    }, 500);
+}
+
+function updateCombo(val) {
+    comboDisp.innerText = val;
+    // アニメーション
+    comboDisp.style.transform = "scale(1.5)";
+    setTimeout(() => { comboDisp.style.transform = "scale(1)"; }, 100);
+}
+
+</script>
+</body>
+</html>
