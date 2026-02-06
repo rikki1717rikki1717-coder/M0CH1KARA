@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>鬼レンチャン 採点プレイヤー Ver.2</title>
+    <title>鬼レンチャン 採点プレイヤー Ver.3</title>
     <style>
         body {
             background-color: #000;
@@ -51,6 +51,7 @@
             display: flex;
             justify-content: space-between;
             align-items: flex-start;
+            pointer-events: auto; /* ボタン押せるように */
         }
         .score-box {
             font-size: 20px; font-weight: bold; color: #ffcc00;
@@ -87,7 +88,6 @@
             z-index: 20;
         }
 
-        /* カウントダウン */
         #countdown-overlay {
             position: absolute;
             top: 0; left: 0; width: 100%; height: 100%;
@@ -102,7 +102,6 @@
             background: rgba(0,0,0,0.3);
         }
 
-        /* スタート・リザルト画面 */
         #start-screen {
             position: absolute;
             top: 0; left: 0; width: 100%; height: 100%;
@@ -130,6 +129,14 @@
         }
         .btn:active { transform: scale(0.95); }
         .file-btn { background: #555; box-shadow: none; border-color: #888; font-size: 16px; }
+        
+        /* ガイドメロディボタン */
+        .toggle-btn {
+            background: #333; border: 1px solid #888; color: #aaa;
+            padding: 5px 10px; font-size: 12px; border-radius: 4px; cursor: pointer;
+            margin-right: 10px;
+        }
+        .toggle-btn.active { background: #00dd00; color: white; border-color: #fff; }
 
         input[type="file"] { display: none; }
         
@@ -148,7 +155,9 @@
             <div id="header-info">
                 <div>
                     <div style="font-size:16px; color:#fff; font-weight:bold;" id="song-title">Song Title</div>
-                    <div style="font-size:12px; color:#aaa;">Artist</div>
+                    <div style="margin-top:5px;">
+                        <button id="guide-toggle" class="toggle-btn">ガイド音 OFF</button>
+                    </div>
                 </div>
                 <div class="score-box">
                     COMBO: <span id="combo-disp">0</span><br>
@@ -165,8 +174,8 @@
         <div id="countdown-overlay">4</div>
 
         <div id="start-screen">
-            <h2 style="color:#00ccff; margin-bottom: 5px;">鬼レンチャン 採点機</h2>
-            <p style="font-size:12px; color:#aaa; margin-bottom: 20px;">※イヤホン必須 / 1オクターブズレOK</p>
+            <h2 style="color:#00ccff; margin-bottom: 5px;">鬼レンチャン 採点機 V3</h2>
+            <p style="font-size:12px; color:#aaa; margin-bottom: 20px;">※ガイド音を使う場合はイヤホン必須</p>
             
             <div id="result-area">
                 <div>音程正確率</div>
@@ -191,11 +200,9 @@
 
 <script>
 /**
- * 鬼レンチャン風 プレイヤー Ver.2
- * - オク下対応
- * - 赤/灰色の軌跡
- * - カウントダウン
- * - 採点機能
+ * 鬼レンチャン風 プレイヤー Ver.3
+ * - ガイドメロディ (Oscillator)
+ * - 判定バーの視覚化 (線ではなく矩形)
  */
 
 // --- 変数定義 ---
@@ -203,21 +210,24 @@ let songData = [];
 let songMeta = {};
 let isPlaying = false;
 let audioCtx, analyser, microphone;
+let guideOsc, guideGain; // ガイドメロディ用
+let isGuideOn = false;
+
 let pitchBuffer = [];
 const BUFFER_SIZE = 5;
 
 // ゲーム進行
-let startTime = 0; // 楽曲開始時刻（カウントダウン後）
+let startTime = 0; 
+let lastFrameTime = 0; // 描画幅計算用
 let songBPM = 120;
 let currentCombo = 0;
 let lastHanteiTime = 0;
 let isVoiceActive = false;
-let detectedPitch = -1; // MIDI Note
+let detectedPitch = -1;
 
 // 採点用
-let totalCheckFrames = 0; // 判定対象になったフレーム数
-let hitFrames = 0; // 正解したフレーム数
-let userTrace = []; // { pageId, x, y, isHit, timestamp }
+let totalCheckFrames = 0;
+let hitFrames = 0;
 
 // DOM
 const canvas = document.getElementById('gameCanvas');
@@ -240,6 +250,7 @@ const resultArea = document.getElementById('result-area');
 const resScore = document.getElementById('res-score');
 const resRank = document.getElementById('res-rank');
 const micThreshInput = document.getElementById('mic-threshold');
+const guideToggle = document.getElementById('guide-toggle');
 
 // リサイズ
 function resizeCanvas() {
@@ -259,14 +270,10 @@ fileInput.addEventListener('change', (e) => {
             const json = JSON.parse(ev.target.result);
             if (json.meta) songMeta = json.meta;
             if (json.data) songData = json.data; else songData = json;
-            
             fileStatus.innerText = "読込OK: " + (songMeta.title || "無題");
             fileStatus.style.color = "#00ff00";
             titleDisp.innerText = songMeta.title || "";
-            
-            // ユーザー軌跡リセット
             songData.forEach(p => p.trails = []); 
-
             startBtn.style.opacity = 1;
             startBtn.style.pointerEvents = "auto";
             resultArea.style.display = "none";
@@ -277,16 +284,51 @@ fileInput.addEventListener('change', (e) => {
     reader.readAsText(file);
 });
 
+// --- ガイド音切り替え ---
+guideToggle.addEventListener('click', () => {
+    isGuideOn = !isGuideOn;
+    if (isGuideOn) {
+        guideToggle.classList.add('active');
+        guideToggle.innerText = "ガイド音 ON";
+    } else {
+        guideToggle.classList.remove('active');
+        guideToggle.innerText = "ガイド音 OFF";
+    }
+});
+
 // --- オーディオ初期化 ---
 async function initAudio() {
     if (audioCtx) return;
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    
+    // マイク入力
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
     microphone = audioCtx.createMediaStreamSource(stream);
     analyser = audioCtx.createAnalyser();
     analyser.fftSize = 2048;
     microphone.connect(analyser);
     pitchBuffer = new Array(BUFFER_SIZE).fill(-1);
+
+    // ガイドメロディ用オシレーター
+    guideOsc = audioCtx.createOscillator();
+    guideGain = audioCtx.createGain();
+    guideOsc.type = 'sawtooth'; // 少し目立つ音
+    guideOsc.frequency.value = 440;
+    guideGain.gain.value = 0; // 最初は無音
+    
+    // フィルター（音を少し柔らかく）
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = "lowpass";
+    filter.frequency.value = 1000;
+
+    guideOsc.connect(filter);
+    filter.connect(guideGain);
+    guideGain.connect(audioCtx.destination);
+    guideOsc.start();
+}
+
+function getFreq(pitch) {
+    return 440 * Math.pow(2, (pitch - 69) / 12);
 }
 
 // --- 音程検出 (AutoCorrelate) ---
@@ -301,7 +343,6 @@ function getPitch() {
     if (rms < parseFloat(micThreshInput.value)) return -1;
 
     const sampleRate = audioCtx.sampleRate;
-    // 歌声の範囲 (およそ男性LowG ~ 女性HiHiAあたりまでカバー)
     const minPeriod = Math.floor(sampleRate / 1100); 
     const maxPeriod = Math.floor(sampleRate / 70); 
 
@@ -310,7 +351,6 @@ function getPitch() {
 
     for (let p = minPeriod; p <= maxPeriod; p++) {
         let correlation = 0;
-        // 計算量削減のため間引き
         for (let i = 0; i < bufferLength - p; i += 2) {
             correlation += buffer[i] * buffer[i + p];
         }
@@ -339,11 +379,8 @@ startBtn.addEventListener('click', async () => {
 function startCountdown() {
     songBPM = parseInt(songMeta.bpm) || 120;
     countdownOverlay.style.display = 'flex';
-    
     let count = 4;
     countdownOverlay.innerText = count;
-
-    // BPMに基づいてカウント (60/BPM * 1000 ms)
     const beatMs = (60 / songBPM) * 1000;
 
     const timer = setInterval(() => {
@@ -356,7 +393,6 @@ function startCountdown() {
         } else {
             clearInterval(timer);
             countdownOverlay.style.display = 'none';
-            // ゲーム開始
             startGame();
         }
     }, beatMs);
@@ -365,16 +401,13 @@ function startCountdown() {
 function startGame() {
     isPlaying = true;
     startTime = audioCtx.currentTime;
+    lastFrameTime = startTime;
     currentCombo = 0;
     totalCheckFrames = 0;
     hitFrames = 0;
     updateCombo(0);
     accDisp.innerText = "100.0";
-    
-    // 軌跡データの初期化
-    userTrace = [];
     songData.forEach(p => p.trails = []);
-
     gameLoop();
 }
 
@@ -384,6 +417,9 @@ function gameLoop() {
 
     const currentTime = audioCtx.currentTime;
     const elapsedTime = currentTime - startTime;
+    const deltaTime = currentTime - lastFrameTime; // 秒
+    lastFrameTime = currentTime;
+
     const globalBeat = elapsedTime * (songBPM / 60);
 
     // ページ特定
@@ -403,9 +439,8 @@ function gameLoop() {
         beatSum += p.beatDuration;
     }
 
-    // 終了判定
-    const totalBeats = songData.reduce((acc, p) => acc + p.beatDuration, 0);
-    if (globalBeat > totalBeats + 2) {
+    if (globalBeat > songData.reduce((acc, p) => acc + p.beatDuration, 0) + 2) {
+        stopGuide();
         showResult();
         return;
     }
@@ -418,7 +453,6 @@ function gameLoop() {
     } else {
         isVoiceActive = false;
     }
-    
     let validPitches = pitchBuffer.filter(p => p !== -1);
     detectedPitch = (validPitches.length > 0) ? (validPitches.reduce((a,b)=>a+b,0)/validPitches.length) : -1;
 
@@ -441,9 +475,12 @@ function gameLoop() {
         // グリッド
         drawGrid(baseOffsetY);
 
-        // 音符と判定
+        // 音符と判定、ガイド音
         let targetNote = null;
         
+        // ガイド音制御
+        let isNotePlaying = false;
+
         currentPage.notes.forEach(note => {
             if (note.pitch === -999) return;
             const x = (note.startBeat / currentPage.beatDuration) * canvas.width;
@@ -453,22 +490,17 @@ function gameLoop() {
             let isPassed = localBeat > note.startBeat + note.lengthBeat;
             let isCurrent = localBeat >= note.startBeat && !isPassed;
 
-            // バーの色ロジック:
-            // 未来 = 白
-            // 過去(ミス) = 灰色 (デフォルト)
-            // 過去(ヒット) = 上から金色の軌跡を描くので、ベースは灰色でOK
             let color = '#fff'; 
             if (isPassed || (isCurrent && localBeat > note.startBeat)) {
-                color = '#555'; // 過ぎた部分は灰色
+                color = '#555'; 
             }
             if (isCurrent) {
-                targetNote = note; // 判定対象
+                targetNote = note;
+                isNotePlaying = true;
             }
 
-            // ベースのバー描画
             drawRoundedRect(ctx, x, y - BAR_HEIGHT/2, w, BAR_HEIGHT, 4, color);
             
-            // 現在のバーの「まだ来てない部分」を白く上書き
             if (isCurrent) {
                 const progress = (localBeat - note.startBeat) / note.lengthBeat;
                 const doneW = w * progress;
@@ -477,30 +509,26 @@ function gameLoop() {
             }
         });
 
-        // 判定ロジック & 軌跡保存
+        // ガイドメロディ更新
+        updateGuide(isNotePlaying, targetNote ? targetNote.pitch : 0);
+
+        // 判定ロジック & 軌跡保存 (バー形式)
         if (isVoiceActive && detectedPitch !== -1) {
             let displayPitch = detectedPitch;
             let isHit = false;
 
             if (targetNote) {
-                // --- オク下判定ロジック ---
-                // ターゲット音程との差分（絶対値）
                 let diff = Math.abs(detectedPitch - targetNote.pitch);
-                // 12で割った余りを見る (0に近いか、12に近いならOK)
                 let octDiff = diff % 12;
-                if (octDiff > 6) octDiff = 12 - octDiff; // 11.9とかなら0.1扱いにする
+                if (octDiff > 6) octDiff = 12 - octDiff; 
 
-                // 許容範囲（半音の半分 = 0.5）
                 if (octDiff < 0.5) {
                     isHit = true;
                 }
 
-                // 描画用に、ターゲット音程の近くのオクターブに「寄せる」
-                // (例: Target C4(60), User C3(48) -> Userを60として描画したい)
-                // 単純に差分が一番小さいオクターブを探す
+                // 描画位置補正 (ターゲットの近くのオクターブへ)
                 let minVisDiff = 999;
                 let bestVisPitch = displayPitch;
-                
                 for (let oct = -2; oct <= 2; oct++) {
                     let p = detectedPitch + (oct * 12);
                     if (Math.abs(p - targetNote.pitch) < minVisDiff) {
@@ -510,88 +538,87 @@ function gameLoop() {
                 }
                 displayPitch = bestVisPitch;
 
-                // 採点加算
                 totalCheckFrames++;
                 if (isHit) hitFrames++;
             } else {
-                // ターゲットがない時は、画面中央付近のオクターブに合わせる
-                while (displayPitch < midPitch - 6) displayPitch += 12;
-                while (displayPitch > midPitch + 6) displayPitch -= 12;
+                 while (displayPitch < midPitch - 6) displayPitch += 12;
+                 while (displayPitch > midPitch + 6) displayPitch -= 12;
             }
             
-            // 軌跡データを保存
-            const traceX = (localBeat / currentPage.beatDuration) * canvas.width;
-            const traceY = baseOffsetY - (displayPitch * PITCH_SCALE);
+            // 軌跡データを保存 (線ではなく「矩形」として保存)
+            // このフレームで進んだ幅
+            const beatDelta = deltaTime * (songBPM / 60);
+            const w = (beatDelta / currentPage.beatDuration) * canvas.width;
+            const x = (localBeat / currentPage.beatDuration) * canvas.width - w; // 現在位置の手前に描画
+            const y = baseOffsetY - (displayPitch * PITCH_SCALE);
             
-            // 配列に追加 (描画用)
             if (!currentPage.trails) currentPage.trails = [];
             currentPage.trails.push({
-                x: traceX, y: traceY, isHit: isHit
+                x: x, y: y, w: w, isHit: isHit
             });
 
-            // コンボ・エフェクト
             if (isHit && targetNote) {
                 showHantei("OK!", '#ffff00');
-                // キラキラエフェクト
+                // キラキラ
                 ctx.shadowBlur = 20; ctx.shadowColor = '#ffff00';
-                ctx.fillStyle = '#ffff00';
-                ctx.beginPath(); ctx.arc(traceX, traceY, 8, 0, Math.PI*2); ctx.fill();
-                ctx.shadowBlur = 0;
-            } else {
-                // ミス時のカーソル (赤)
-                ctx.fillStyle = '#ff0000';
-                ctx.beginPath(); ctx.arc(traceX, traceY, 6, 0, Math.PI*2); ctx.fill();
             }
-
-            // 正確率更新 (10フレームに1回くらいDOM更新)
-            if (totalCheckFrames % 10 === 0 && totalCheckFrames > 0) {
+            
+            // 正確率更新
+            if (totalCheckFrames % 15 === 0 && totalCheckFrames > 0) {
                 const rate = (hitFrames / totalCheckFrames) * 100;
                 accDisp.innerText = rate.toFixed(1);
             }
         }
 
-        // --- 軌跡の描画 (保存されたデータを線でつなぐ) ---
-        if (currentPage.trails && currentPage.trails.length > 1) {
-            ctx.lineWidth = 4;
-            ctx.lineCap = 'round';
-            ctx.lineJoin = 'round';
+        // --- 軌跡の描画 (バーとして描画) ---
+        if (currentPage.trails) {
+            currentPage.trails.forEach(t => {
+                // 画面外は描画しない（軽量化）
+                if(t.x + t.w < 0 || t.x > canvas.width) return;
 
-            // Hit区間(金) と Miss区間(赤) を分けて描くのは重いので、
-            // 短いセグメントごとに描画する
-            for (let i = 1; i < currentPage.trails.length; i++) {
-                const p1 = currentPage.trails[i-1];
-                const p2 = currentPage.trails[i];
-                
-                // 距離が飛びすぎてたら描かない（リセット直後など）
-                if (p2.x < p1.x) continue; 
-
-                ctx.beginPath();
-                ctx.moveTo(p1.x, p1.y);
-                ctx.lineTo(p2.x, p2.y);
-
-                if (p2.isHit) {
-                    ctx.strokeStyle = 'rgba(255, 220, 0, 0.8)'; // 金色
+                if (t.isHit) {
+                    ctx.fillStyle = '#ffcc00'; // 金
                     ctx.shadowBlur = 10; ctx.shadowColor = 'orange';
-                    ctx.lineWidth = 6; // Hitは太く
                 } else {
-                    ctx.strokeStyle = 'rgba(255, 0, 0, 0.6)'; // 赤色
+                    ctx.fillStyle = '#ff4444'; // 赤
                     ctx.shadowBlur = 0;
-                    ctx.lineWidth = 3;
                 }
-                ctx.stroke();
+                
+                // バーと同じ高さで描画 (BAR_HEIGHT)
+                drawRoundedRect(ctx, t.x, t.y - BAR_HEIGHT/2, Math.max(t.w, 1), BAR_HEIGHT, 2, ctx.fillStyle);
                 ctx.shadowBlur = 0;
-            }
+            });
         }
 
-        // 再生ヘッド線
+        // 再生ヘッド
         const cursorX = (localBeat / currentPage.beatDuration) * canvas.width;
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
         ctx.lineWidth = 2;
         ctx.beginPath(); ctx.moveTo(cursorX, 0); ctx.lineTo(cursorX, canvas.height); ctx.stroke();
+    } else {
+        stopGuide();
     }
 
     requestAnimationFrame(gameLoop);
 }
+
+// ガイド音管理
+function updateGuide(shouldPlay, pitch) {
+    if (!isGuideOn) {
+        guideGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.05);
+        return;
+    }
+    if (shouldPlay) {
+        guideOsc.frequency.setTargetAtTime(getFreq(pitch), audioCtx.currentTime, 0.05);
+        guideGain.gain.setTargetAtTime(0.1, audioCtx.currentTime, 0.05);
+    } else {
+        guideGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.05);
+    }
+}
+function stopGuide() {
+    if(guideGain) guideGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.05);
+}
+
 
 // --- リザルト表示 ---
 function showResult() {
@@ -653,8 +680,6 @@ function showHantei(text, color) {
     const now = Date.now();
     if (now - lastHanteiTime < 300) return; 
     lastHanteiTime = now;
-    
-    // コンボ加算
     currentCombo++;
     updateCombo(currentCombo);
 }
